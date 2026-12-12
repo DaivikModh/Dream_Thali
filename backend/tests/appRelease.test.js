@@ -24,13 +24,14 @@ function check(cond, name) {
   }
 }
 
-function httpGet(urlPath) {
+function httpGet(urlPath, headers = {}) {
   return new Promise((resolve, reject) => {
     const req = http.get(
       {
         hostname: "localhost",
         port: Number(process.env.PORT),
         path: urlPath,
+        headers,
       },
       (res) => {
         const chunks = [];
@@ -122,6 +123,30 @@ async function run() {
       downloadInvalidUrl.status === 404,
       "GET /api/app/download rejects non-http(s) APP_RELEASE_URL and returns 404"
     );
+    // 3d. Browser navigation (Accept: text/html) with APP_RELEASE_URL serves one-shot auto-close page
+    process.env.APP_RELEASE_URL = "https://github.com/example/snaporder/releases/download/v1.0.0/app-release.apk";
+    const browserPage = await httpGet("/api/app/download", {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    });
+    const browserHtml = browserPage.buffer.toString("utf8");
+    check(
+      browserPage.status === 200 &&
+        String(browserPage.headers["content-type"] || "").includes("text/html") &&
+        browserPage.headers["cache-control"] === "no-store" &&
+        browserHtml.includes("sessionStorage") &&
+        browserHtml.includes("window.close()") &&
+        browserHtml.includes("/api/app/download?direct=1"),
+      "Browser navigation to /api/app/download serves one-shot HTML page with sessionStorage guard and window.close()"
+    );
+
+    const browserDirect = await httpGet("/api/app/download?direct=1", {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    });
+    check(
+      browserDirect.status === 302 &&
+        browserDirect.headers["location"] === process.env.APP_RELEASE_URL,
+      "GET /api/app/download?direct=1 bypasses HTML wrapper and redirects to APP_RELEASE_URL"
+    );
     delete process.env.APP_RELEASE_URL;
 
     // 4. Create a dummy 2MB APK file to verify streaming, headers, and integrity
@@ -195,7 +220,31 @@ async function run() {
     if (origReleaseUrl !== undefined) {
       process.env.APP_RELEASE_URL = origReleaseUrl;
     } else {
-      delete process.env.APP_RELEASE_URL;
+      // 3d. Browser navigation (Accept: text/html) with APP_RELEASE_URL serves one-shot auto-close page
+    process.env.APP_RELEASE_URL = "https://github.com/example/snaporder/releases/download/v1.0.0/app-release.apk";
+    const browserPage = await httpGet("/api/app/download", {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    });
+    const browserHtml = browserPage.buffer.toString("utf8");
+    check(
+      browserPage.status === 200 &&
+        String(browserPage.headers["content-type"] || "").includes("text/html") &&
+        browserPage.headers["cache-control"] === "no-store" &&
+        browserHtml.includes("sessionStorage") &&
+        browserHtml.includes("window.close()") &&
+        browserHtml.includes("/api/app/download?direct=1"),
+      "Browser navigation to /api/app/download serves one-shot HTML page with sessionStorage guard and window.close()"
+    );
+
+    const browserDirect = await httpGet("/api/app/download?direct=1", {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    });
+    check(
+      browserDirect.status === 302 &&
+        browserDirect.headers["location"] === process.env.APP_RELEASE_URL,
+      "GET /api/app/download?direct=1 bypasses HTML wrapper and redirects to APP_RELEASE_URL"
+    );
+    delete process.env.APP_RELEASE_URL;
     }
     // Clean up test APK and restore any pre-existing APK
     if (fs.existsSync(APK_PATH)) {
