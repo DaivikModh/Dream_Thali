@@ -1,4 +1,4 @@
-const { google } = require("googleapis");
+const { getEnvVar } = require("../utils/runtimeEnv");
 
 let customTransportOverride = null;
 
@@ -23,19 +23,22 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function getMailConfig() {
+function getMailConfig(envOverride = null) {
+  const read = (key) =>
+    envOverride && envOverride[key] !== undefined ? envOverride[key] : getEnvVar(key, "");
+
   return {
-    gmailUser: String(process.env.GMAIL_USER || "").trim(),
-    clientId: String(process.env.GOOGLE_CLIENT_ID || "").trim(),
-    clientSecret: String(process.env.GOOGLE_CLIENT_SECRET || "").trim(),
-    redirectUri: String(process.env.GOOGLE_REDIRECT_URI || "").trim(),
-    refreshToken: String(process.env.GOOGLE_REFRESH_TOKEN || "").trim(),
+    gmailUser: String(read("GMAIL_USER") || "").trim(),
+    clientId: String(read("GOOGLE_CLIENT_ID") || "").trim(),
+    clientSecret: String(read("GOOGLE_CLIENT_SECRET") || "").trim(),
+    redirectUri: String(read("GOOGLE_REDIRECT_URI") || "").trim(),
+    refreshToken: String(read("GOOGLE_REFRESH_TOKEN") || "").trim(),
   };
 }
 
-function isConfigured() {
+function isConfigured(envOverride = null) {
   if (customTransportOverride) return true;
-  const cfg = getMailConfig();
+  const cfg = getMailConfig(envOverride);
   return (
     !isPlaceholder(cfg.gmailUser) &&
     !isPlaceholder(cfg.clientId) &&
@@ -44,11 +47,11 @@ function isConfigured() {
   );
 }
 
-function getDiagnosticSummary() {
-  const cfg = getMailConfig();
+function getDiagnosticSummary(envOverride = null) {
+  const cfg = getMailConfig(envOverride);
   return {
     provider: "gmail_api",
-    configured: isConfigured(),
+    configured: isConfigured(envOverride),
     gmailUser: isPlaceholder(cfg.gmailUser) ? null : cfg.gmailUser,
     clientIdConfigured: !isPlaceholder(cfg.clientId),
     clientSecretConfigured: !isPlaceholder(cfg.clientSecret),
@@ -57,8 +60,11 @@ function getDiagnosticSummary() {
   };
 }
 
-function getRecoveryPageUrl() {
-  const base = (process.env.APP_PUBLIC_URL || "https://api-snaporder.onrender.com").replace(/\/+$/, "");
+function getRecoveryPageUrl(envOverride = null) {
+  const rawBase =
+    (envOverride && envOverride.APP_PUBLIC_URL) ||
+    getEnvVar("APP_PUBLIC_URL", "https://api-snaporder.onrender.com");
+  const base = String(rawBase).replace(/\/+$/, "");
   return `${base}/recovery`;
 }
 
@@ -99,6 +105,34 @@ function buildRawMimeMessage({ from, to, subject, text, html }) {
   return encodeBase64Url(lines.join("\r\n"));
 }
 
+async function fetchGoogleAccessToken(cfg) {
+  const body = new URLSearchParams({
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+    refresh_token: cfg.refreshToken,
+    grant_type: "refresh_token",
+  });
+
+  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: body.toString(),
+  });
+
+  const tokenData = await tokenRes.json().catch(() => ({}));
+  if (!tokenRes.ok || !tokenData.access_token) {
+    const errMsg =
+      tokenData.error_description ||
+      tokenData.error ||
+      `HTTP ${tokenRes.status} from Google OAuth token endpoint`;
+    throw new Error(`Gmail OAuth token refresh failed: ${errMsg}`);
+  }
+
+  return tokenData.access_token;
+}
+
 async function sendMail({ to, subject, text, html }) {
   const recipient = String(to || "").trim();
   if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(recipient)) {
@@ -132,16 +166,6 @@ async function sendMail({ to, subject, text, html }) {
     throw new Error("GOOGLE_REFRESH_TOKEN is missing or not configured on the server.");
   }
 
-  const oauth2Client = new google.auth.OAuth2(
-    cfg.clientId,
-    cfg.clientSecret,
-    !isPlaceholder(cfg.redirectUri) ? cfg.redirectUri : undefined
-  );
-  oauth2Client.setCredentials({
-    refresh_token: cfg.refreshToken,
-  });
-
-  const gmail = google.gmail({ version: "v1", auth: oauth2Client });
   const raw = buildRawMimeMessage({
     from: fromHeader,
     to: recipient,
@@ -151,116 +175,100 @@ async function sendMail({ to, subject, text, html }) {
   });
 
   try {
-    const response = await gmail.users.messages.send({
-      userId: "me",
-      requestBody: { raw },
+    const accessToken = await fetchGoogleAccessToken(cfg);
+    const gmailRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ raw }),
     });
 
-    const messageId = response?.data?.id;
+    const responseData = await gmailRes.json().catch(() => ({}));
+    if (!gmailRes.ok) {
+      const apiErr = responseData?.error?.message || `HTTP ${gmailRes.status}`;
+      throw new Error(apiErr);
+    }
+
+    const messageId = responseData?.id;
     if (!messageId) {
       throw new Error("Gmail API did not return a message ID.");
     }
 
-    return { messageId, data: response.data };
+    return {
+      accepted: [recipient],
+      messageId,
+      threadId: responseData?.threadId || null,
+      provider: "gmail_api",
+    };
   } catch (err) {
-    const status = err?.code || err?.response?.status || null;
-    const apiError = err?.response?.data?.error;
-    const errorCode =
-      typeof apiError === "string"
-        ? apiError
-        : apiError?.status || err?.errors?.[0]?.reason || "GMAIL_API_ERROR";
-
-    console.error("Gmail API delivery error:", {
-      status,
-      errorCode,
-      message: err?.message || "Unknown Gmail API error",
-    });
-
-    const wrapped = new Error(
-      errorCode === "invalid_grant"
-        ? "Google OAuth refresh token is invalid or expired. Please re-authorize Gmail API."
-        : err?.message || "Failed to send email via Gmail API."
-    );
-    wrapped.code = errorCode;
-    throw wrapped;
+    console.error("Gmail API sendMail error:", err.message);
+    throw new Error(`Gmail API delivery failed: ${err.message}`);
   }
 }
 
-async function sendPasswordResetOtp({ to, userName, otp, expiryMinutes = 10 }) {
-  const safeName = userName || "User";
-  const htmlName = escapeHtml(safeName);
+async function sendVerificationOtpEmail({ to, name, otp, expiryMinutes = 10 }) {
+  const safeName = escapeHtml(name || "User");
+  const safeOtp = escapeHtml(otp);
   const recoveryUrl = getRecoveryPageUrl();
+  const subject = "Dream Thali — Email Verification Code";
+  const text = `Hello ${name || "User"},
 
-  const subject = "Dream Thali — Password Reset Verification Code";
-  const text = [
-    `Hello ${safeName},`,
-    "",
-    "We received a request to reset your Dream Thali account password.",
-    "",
-    `Your 6-digit recovery code is: ${otp}`,
-    `(Select and copy the code above. It expires in ${expiryMinutes} minutes.)`,
-    "",
-    `Open Dream Thali recovery info: ${recoveryUrl}`,
-    "",
-    "If you did not request a password reset, please ignore this email. Your password will remain unchanged.",
-    "",
-    "— Dream Thali Team",
-  ].join("\n");
+Your Dream Thali email verification code is: ${otp}
 
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #eee; border-radius: 12px; color: #222; background: #ffffff;">
-      <h2 style="color: #FF6B2C; margin-top: 0;">Dream Thali Password Reset</h2>
-      <p>Hello ${htmlName},</p>
-      <p>Use the 6-digit verification code below to reset your Dream Thali password. This code expires in <strong>${expiryMinutes} minutes</strong>.</p>
-      <div style="background: #FFF4EE; border: 1px dashed #FF6B2C; border-radius: 10px; padding: 18px; text-align: center; margin: 20px 0;">
-        <div style="font-size: 12px; color: #666; margin-bottom: 6px;">Tap and hold or select code to copy</div>
-        <div style="font-family: 'Courier New', monospace; font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #111; user-select: all; -webkit-user-select: all;">${otp}</div>
-      </div>
-      <div style="text-align: center; margin: 20px 0;">
-        <a href="${recoveryUrl}" style="display: inline-block; background-color: #FF6B2C; color: #ffffff; text-decoration: none; font-weight: bold; padding: 12px 22px; border-radius: 8px;">Copy OTP &amp; Open Recovery</a>
-      </div>
-      <p style="font-size: 13px; color: #666;">If you did not request a password reset, please ignore this email. Your password will not be changed.</p>
-      <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
-      <p style="font-size: 12px; color: #999; margin-bottom: 0;">Dream Thali • Multi-Restaurant Tiffin Platform</p>
+This code expires in ${expiryMinutes} minutes. If you did not request this, please ignore this email.
+
+— Dream Thali (${recoveryUrl})`;
+
+  const html = `<div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #f0e4dc; border-radius: 12px; background: #ffffff;">
+    <h2 style="color: #FF6B2C; margin: 0 0 12px;">Dream Thali</h2>
+    <p style="color: #333; line-height: 1.5;">Hello ${safeName},</p>
+    <p style="color: #333; line-height: 1.5;">Use the verification code below to confirm your email address:</p>
+    <div style="margin: 20px 0; padding: 16px; background: #FFF4EE; border-radius: 10px; text-align: center; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #FF6B2C;">
+      ${safeOtp}
     </div>
-  `;
+    <p style="color: #666; font-size: 13px;">This code expires in ${expiryMinutes} minutes. Never share it with anyone.</p>
+    <hr style="border: none; border-top: 1px solid #f2e8e2; margin: 20px 0;" />
+    <p style="color: #888; font-size: 12px; margin: 0;">Sent by Dream Thali (dreamthali.info@gmail.com). <a href="${recoveryUrl}" style="color: #FF6B2C;">Account Recovery Help</a></p>
+  </div>`;
 
   return sendMail({ to, subject, text, html });
 }
 
-async function sendEmailVerificationOtp({ to, userName, otp, expiryMinutes = 10 }) {
-  const safeName = userName || "User";
-  const htmlName = escapeHtml(safeName);
-  const subject = "Dream Thali — Verify Your Email Address";
-  const text = [
-    `Hello ${safeName},`,
-    "",
-    `Your Dream Thali email verification code is: ${otp}`,
-    `This code expires in ${expiryMinutes} minutes.`,
-    "",
-    "If you did not request this verification, please ignore this email.",
-  ].join("\n");
+async function sendPasswordResetOtpEmail({ to, name, otp, expiryMinutes = 10 }) {
+  const safeName = escapeHtml(name || "User");
+  const safeOtp = escapeHtml(otp);
+  const recoveryUrl = getRecoveryPageUrl();
+  const subject = "Dream Thali — Password Reset Code";
+  const text = `Hello ${name || "User"},
 
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #eee; border-radius: 12px; color: #222; background: #ffffff;">
-      <h2 style="color: #FF6B2C; margin-top: 0;">Verify Your Dream Thali Email</h2>
-      <p>Hello ${htmlName},</p>
-      <p>Enter the 6-digit code below in the Dream Thali app to verify your email address. It expires in <strong>${expiryMinutes} minutes</strong>.</p>
-      <div style="background: #FFF4EE; border: 1px dashed #FF6B2C; border-radius: 10px; padding: 18px; text-align: center; margin: 20px 0;">
-        <div style="font-size: 12px; color: #666; margin-bottom: 6px;">Tap and hold or select code to copy</div>
-        <div style="font-family: 'Courier New', monospace; font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #111; user-select: all; -webkit-user-select: all;">${otp}</div>
-      </div>
-      <p style="font-size: 13px; color: #666;">If you did not request this, you can safely ignore this email.</p>
-      <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
-      <p style="font-size: 12px; color: #999; margin-bottom: 0;">Dream Thali • Multi-Restaurant Tiffin Platform</p>
+We received a request to reset your Dream Thali password.
+
+Your password reset code is: ${otp}
+
+Enter this 6-digit code inside the Dream Thali app to set a new password. The code expires in ${expiryMinutes} minutes.
+If you did not request a password reset, you can safely ignore this email.
+
+Recovery instructions: ${recoveryUrl}`;
+
+  const html = `<div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #f0e4dc; border-radius: 12px; background: #ffffff;">
+    <h2 style="color: #FF6B2C; margin: 0 0 12px;">Dream Thali Password Reset</h2>
+    <p style="color: #333; line-height: 1.5;">Hello ${safeName},</p>
+    <p style="color: #333; line-height: 1.5;">Use the 6-digit code below inside the Dream Thali app to reset your password:</p>
+    <div style="margin: 20px 0; padding: 16px; background: #FFF4EE; border-radius: 10px; text-align: center; font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #FF6B2C;">
+      ${safeOtp}
     </div>
-  `;
+    <p style="color: #666; font-size: 13px;">This code expires in ${expiryMinutes} minutes. If you did not request this reset, ignore this email.</p>
+    <hr style="border: none; border-top: 1px solid #f2e8e2; margin: 20px 0;" />
+    <p style="color: #888; font-size: 12px; margin: 0;">Sent by Dream Thali (dreamthali.info@gmail.com). <a href="${recoveryUrl}" style="color: #FF6B2C;">Need help?</a></p>
+  </div>`;
 
   return sendMail({ to, subject, text, html });
 }
 
-function setTestTransport(transport) {
-  customTransportOverride = transport;
+function setCustomTransportForTests(transport) {
+  customTransportOverride = transport || null;
 }
 
 module.exports = {
@@ -268,7 +276,10 @@ module.exports = {
   getDiagnosticSummary,
   buildRawMimeMessage,
   sendMail,
-  sendPasswordResetOtp,
-  sendEmailVerificationOtp,
-  setTestTransport,
+  sendVerificationOtpEmail,
+  sendEmailVerificationOtp: sendVerificationOtpEmail,
+  sendPasswordResetOtpEmail,
+  sendPasswordResetOtp: sendPasswordResetOtpEmail,
+  setCustomTransportForTests,
+  setTestTransport: setCustomTransportForTests,
 };

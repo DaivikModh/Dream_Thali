@@ -26,7 +26,7 @@ async function run() {
   console.log("\n=== Change 13 Gmail API (OAuth 2.0) Migration Tests ===\n");
 
   try {
-    check(Boolean(pkg.dependencies?.googleapis), "package.json includes googleapis dependency");
+    check(!pkg.dependencies?.googleapis, "package.json does not include googleapis (migrated to fetch())");
     check(!pkg.dependencies?.nodemailer, "package.json does not include nodemailer");
     check(!pkg.dependencies?.resend, "package.json does not include resend");
 

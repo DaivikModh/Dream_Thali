@@ -1,11 +1,7 @@
-const http = require("http");
-const crypto = require("crypto");
-
-// Use an isolated port so tests never collide with a running dev server
-process.env.PORT = process.env.TEST_APP_PORT || "3499";
-
-const app = require("../server");
+const { createHonoApp } = require("../src/honoApp");
 const { setR2BucketOverride, APK_R2_KEY } = require("../services/r2StorageService");
+
+const app = createHonoApp();
 
 let passed = 0;
 let failed = 0;
@@ -58,35 +54,32 @@ function createMockR2Bucket() {
   };
 }
 
-function httpGet(urlPath, headers = {}) {
-  return new Promise((resolve, reject) => {
-    const req = http.get(
-      {
-        hostname: "localhost",
-        port: Number(process.env.PORT),
-        path: urlPath,
-        headers,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => {
-          const buffer = Buffer.concat(chunks);
-          let json = null;
-          try {
-            json = JSON.parse(buffer.toString("utf8"));
-          } catch (_) {}
-          resolve({
-            status: res.statusCode,
-            headers: res.headers,
-            buffer,
-            json,
-          });
-        });
-      }
-    );
-    req.on("error", reject);
+const crypto = require("crypto");
+let currentMockR2 = null;
+
+async function httpGet(urlPath, headers = {}) {
+  const req = new Request(`http://localhost${urlPath}`, { method: "GET", headers });
+  const env = {
+    R2_BUCKET: currentMockR2,
+    APP_RELEASE_URL: process.env.APP_RELEASE_URL || "",
+  };
+  const res = await app.fetch(req, env, { waitUntil() {} });
+  const ab = await res.arrayBuffer();
+  const buffer = Buffer.from(ab);
+  let json = null;
+  try {
+    json = JSON.parse(buffer.toString("utf8"));
+  } catch (_) {}
+  const outHeaders = {};
+  res.headers.forEach((v, k) => {
+    outHeaders[k.toLowerCase()] = v;
   });
+  return {
+    status: res.status,
+    headers: outHeaders,
+    buffer,
+    json,
+  };
 }
 
 async function run() {
@@ -95,6 +88,7 @@ async function run() {
   const origReleaseUrl = process.env.APP_RELEASE_URL;
   delete process.env.APP_RELEASE_URL;
   const mockR2 = createMockR2Bucket();
+  currentMockR2 = mockR2;
   setR2BucketOverride(mockR2);
 
   try {

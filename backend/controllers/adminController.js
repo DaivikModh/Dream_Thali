@@ -1,9 +1,9 @@
-const bcrypt = require("bcrypt");
 const db = require("../config/db");
 const NotificationService = require("../services/notificationService");
 const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
 const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
 const { normalizeEmail, isValidEmail } = require("../utils/validation");
+const { hashPassword } = require("../utils/password");
 
 const AdminController = {
   // Get all restaurants with owner info
@@ -576,7 +576,7 @@ const AdminController = {
         return res.status(404).json({ success: false, message: "Restaurant not found" });
       }
       const ownerId = restRes.rows[0].owner_id;
-      const newHash = await bcrypt.hash(String(new_password), 10);
+      const newHash = await hashPassword(String(new_password));
 
       await client.query(
         `UPDATE users

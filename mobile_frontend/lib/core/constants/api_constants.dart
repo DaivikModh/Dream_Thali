@@ -1,9 +1,9 @@
 class ApiConstants {
-  // Production backend hosted on Render
-  static const String defaultHost = 'https://api-snaporder.onrender.com';
+  // Production backend hosted on Cloudflare Workers
+  static const String defaultHost = 'https://dream-thali-api.daivikmodh9.workers.dev';
   static const String defaultBaseUrl = '$defaultHost/api';
 
-  // Configurable base URL: Defaults to Render production backend.
+  // Configurable base URL: Defaults to Cloudflare Workers production backend.
   // Can be overridden if needed via --dart-define=API_URL=http://<host>:<port>/api
   static const String _configuredBaseUrl = String.fromEnvironment('API_URL', defaultValue: defaultBaseUrl);
 

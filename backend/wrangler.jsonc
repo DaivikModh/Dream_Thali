@@ -1,0 +1,54 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dream-thali-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "r2_buckets": [
+    {
+      "binding": "R2_BUCKET",
+      "bucket_name": "dream-thali-bucket"
+    }
+  ],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "6028cc63d582409b8001549f2d5604da"
+    }
+  ],
+  "vars": {
+    "GMAIL_USER": "dreamthali.info@gmail.com",
+    "GOOGLE_REDIRECT_URI": "https://developers.google.com/oauthplayground",
+    "APP_PUBLIC_URL": "https://dream-thali-api.daivikmodh9.workers.dev",
+    "APP_RELEASE_URL": ""
+  },
+  "env": {
+    "staging": {
+      "name": "dream-thali-api-staging",
+      "r2_buckets": [
+        {
+          "binding": "R2_BUCKET",
+          "bucket_name": "dream-thali-bucket"
+        }
+      ],
+      "hyperdrive": [
+        {
+          "binding": "HYPERDRIVE",
+          "id": "6028cc63d582409b8001549f2d5604da"
+        }
+      ],
+      "kv_namespaces": [
+        {
+          "binding": "RATE_LIMIT_KV",
+          "id": "620ed2b3870b439ca194a7d8e97f220f"
+        }
+      ],
+      "vars": {
+        "GMAIL_USER": "dreamthali.info@gmail.com",
+        "GOOGLE_REDIRECT_URI": "https://developers.google.com/oauthplayground",
+        "APP_PUBLIC_URL": "https://dream-thali-api-staging.daivikmodh9.workers.dev",
+        "APP_RELEASE_URL": ""
+      }
+    }
+  }
+}

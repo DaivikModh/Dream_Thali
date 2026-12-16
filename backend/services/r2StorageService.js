@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { getEnv } = require("../utils/runtimeEnv");
 
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 const ALLOWED_UPLOAD_FOLDERS = new Set(["avatars", "restaurants", "dishes"]);
@@ -28,6 +29,8 @@ function getR2Bucket(reqOrEnv) {
   if (reqOrEnv && reqOrEnv.R2_BUCKET) return reqOrEnv.R2_BUCKET;
   if (reqOrEnv && reqOrEnv.r2Bucket) return reqOrEnv.r2Bucket;
   if (r2BucketOverride) return r2BucketOverride;
+  const runtimeEnv = getEnv();
+  if (runtimeEnv && runtimeEnv.R2_BUCKET) return runtimeEnv.R2_BUCKET;
   if (typeof globalThis !== "undefined" && globalThis.__R2_BUCKET__) {
     return globalThis.__R2_BUCKET__;
   }

@@ -4,6 +4,7 @@ const NotificationService = require("../services/notificationService");
 const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
 const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
 const { normalizeEmail, isValidEmail } = require("../utils/validation");
+const { hashPassword } = require("../utils/password");
 
 const getTodayDateString = (tz = "Asia/Kolkata") => {
   return new Intl.DateTimeFormat("en-CA", {
@@ -3081,8 +3082,7 @@ OwnerController.createStaff = async (req, res) => {
       return res.status(400).json({ success: false, message: "Password must be at least 6 characters" });
     }
 
-    const bcrypt = require("bcrypt");
-    const passwordHash = await bcrypt.hash(password, 12);
+    const passwordHash = await hashPassword(password);
 
     await client.query("BEGIN");
 
@@ -3298,8 +3298,7 @@ OwnerController.resetStaffPassword = async (req, res) => {
       return res.status(404).json({ success: false, message: "Staff not found" });
     }
     const staff = staffRes.rows[0];
-    const bcrypt = require("bcrypt");
-    const newHash = await bcrypt.hash(String(new_password), 12);
+    const newHash = await hashPassword(String(new_password));
 
     await client.query(
       `UPDATE users

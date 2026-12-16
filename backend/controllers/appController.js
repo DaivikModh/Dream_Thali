@@ -1,5 +1,6 @@
 const { Readable } = require("stream");
 const { getR2Bucket, headApkFromR2, getApkFromR2 } = require("../services/r2StorageService");
+const { getEnv } = require("../utils/runtimeEnv");
 
 const APK_FILENAME = "app-release.apk";
 
@@ -7,7 +8,8 @@ const APK_FILENAME = "app-release.apk";
  * Reads and validates an optional external APK release URL (e.g. GitHub Release asset).
  * Returns a normalized http/https URL string, or null if unset/invalid.
  */
-function getConfiguredReleaseUrl(env = process.env) {
+function getConfiguredReleaseUrl(envOverride = null) {
+  const env = envOverride || getEnv();
   const raw = String((env && env.APP_RELEASE_URL) || "").trim();
   if (!raw) {
     return null;

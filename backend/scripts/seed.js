@@ -1,6 +1,6 @@
 const path = require("path");
 const { Pool } = require("pg");
-const bcrypt = require("bcrypt");
+const bcrypt = require("bcryptjs");
 require("dotenv").config({ path: path.join(__dirname, "../.env") });
 
 const pool = new Pool({

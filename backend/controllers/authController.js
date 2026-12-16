@@ -1,10 +1,10 @@
-const bcrypt = require("bcrypt");
-const jwt = require("jsonwebtoken");
 const db = require("../config/db");
 const NotificationService = require("../services/notificationService");
 const MailService = require("../services/mailService");
 const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
 const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
+const { hashPassword, verifyPassword, needsRehash } = require("../utils/password");
+const { signAuthToken } = require("../utils/jwt");
 const {
   normalizeEmail,
   isValidEmail,
@@ -13,7 +13,6 @@ const {
   verifyOtpHash,
 } = require("../utils/validation");
 
-const JWT_SECRET = process.env.JWT_SECRET || "fallback_secret";
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_COOLDOWN_SECONDS = 60;
 const OTP_MAX_ATTEMPTS = 5;
@@ -22,7 +21,7 @@ const GENERIC_RECOVERY_MESSAGE =
   "If an account with these details exists and has a verified email, a recovery code will be sent.";
 
 const generateToken = (userId, role, tokenVersion = 0) => {
-  return jwt.sign({ userId, role, tokenVersion }, JWT_SECRET, { expiresIn: "30d" });
+  return signAuthToken({ userId, role, tokenVersion }, "30d");
 };
 
 const AuthController = {
@@ -74,7 +73,7 @@ const AuthController = {
 
       await client.query("BEGIN");
 
-      const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await hashPassword(password);
       const lang = ["en", "hi", "gu"].includes(preferred_language) ? preferred_language : "en";
 
       const userRes = await client.query(
@@ -114,7 +113,7 @@ const AuthController = {
 
       await client.query("COMMIT");
 
-      const token = generateToken(user.id, user.role, user.token_version ?? 0);
+      const token = await generateToken(user.id, user.role, user.token_version ?? 0);
       delete user.token_version;
 
       return res.status(201).json({
@@ -224,7 +223,7 @@ const AuthController = {
 
       await client.query("BEGIN");
 
-      const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await hashPassword(password);
       const lang = ["en", "hi", "gu"].includes(preferred_language) ? preferred_language : "en";
 
       const userRes = await client.query(
@@ -297,7 +296,7 @@ const AuthController = {
 
       await client.query("COMMIT");
 
-      const token = generateToken(user.id, user.role, user.token_version ?? 0);
+      const token = await generateToken(user.id, user.role, user.token_version ?? 0);
       delete user.token_version;
 
       return res.status(201).json({
@@ -353,12 +352,24 @@ const AuthController = {
         return res.status(403).json({ success: false, message: "This account has been deactivated" });
       }
 
-      const isMatch = await bcrypt.compare(password, user.password_hash);
+      const isMatch = await verifyPassword(password, user.password_hash);
       if (!isMatch) {
         return res.status(401).json({ success: false, message: "Invalid phone number or password" });
       }
 
-      const token = generateToken(user.id, user.role, user.token_version ?? 0);
+      if (needsRehash(user.password_hash)) {
+        try {
+          const upgradedHash = await hashPassword(password);
+          await db.query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2", [
+            upgradedHash,
+            user.id,
+          ]);
+        } catch (rehashErr) {
+          console.error("Non-fatal PBKDF2 rehash error:", rehashErr.message);
+        }
+      }
+
+      const token = await generateToken(user.id, user.role, user.token_version ?? 0);
       delete user.password_hash;
       delete user.token_version;
 
@@ -966,7 +977,7 @@ const AuthController = {
       }
 
       // Valid OTP: hash new password, clear all OTP state to NULL, and revoke active sessions
-      const newHash = await bcrypt.hash(newPassword, 10);
+      const newHash = await hashPassword(newPassword);
       await client.query(
         `UPDATE users
          SET password_hash = $1,

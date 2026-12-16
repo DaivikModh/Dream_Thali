@@ -1,5 +1,3 @@
-const multer = require("multer");
-const path = require("path");
 const {
   MAX_IMAGE_SIZE_BYTES,
   detectImageMagicTypeFromBytes,
@@ -16,35 +14,44 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 const ALLOWED_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp"]);
 
-function buildFileFilter() {
-  return (req, file, cb) => {
-    const mime = (file.mimetype || "").toLowerCase();
-    const ext = path.extname(file.originalname || "").toLowerCase();
-
-    if (mime === "application/octet-stream") {
-      if (ext && !ALLOWED_EXTENSIONS.has(ext)) {
-        return cb(new Error("Invalid file type. Only JPEG, PNG, and WebP images are allowed."));
-      }
-      return cb(null, true);
-    }
-
-    if (ALLOWED_MIME_TYPES.has(mime)) {
-      return cb(null, true);
-    }
-    return cb(new Error("Invalid file type. Only JPEG, PNG, and WebP images are allowed."));
-  };
-}
-
-function createMemoryUploader() {
-  return multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: MAX_IMAGE_SIZE_BYTES },
-    fileFilter: buildFileFilter(),
-  });
+function getExtension(filename = "") {
+  const idx = String(filename).lastIndexOf(".");
+  return idx === -1 ? "" : String(filename).slice(idx).toLowerCase();
 }
 
 /**
- * Validates all uploaded Multer memory files on req (`req.file` and `req.files`) using magic bytes.
+ * Validates a single uploaded file (size, preliminary MIME/extension, and magic bytes).
+ */
+function validateUploadedFile(file) {
+  if (!file) return null;
+
+  const size = file.size ?? file.buffer?.byteLength ?? 0;
+  if (size > MAX_IMAGE_SIZE_BYTES) {
+    return "Image is too large. Maximum allowed size is 5 MB.";
+  }
+
+  const mime = (file.mimetype || "").toLowerCase();
+  const ext = getExtension(file.originalname || "");
+  if (mime === "application/octet-stream") {
+    if (ext && !ALLOWED_EXTENSIONS.has(ext)) {
+      return "Invalid file type. Only JPEG, PNG, and WebP images are allowed.";
+    }
+  } else if (mime && !ALLOWED_MIME_TYPES.has(mime)) {
+    return "Invalid file type. Only JPEG, PNG, and WebP images are allowed.";
+  }
+
+  const detected = detectImageMagicTypeFromBytes(file.buffer);
+  if (!detected) {
+    return "Invalid image file content. Only JPEG, PNG, and WebP images are allowed.";
+  }
+
+  file.detectedMimeType = detected.mimeType;
+  file.detectedExt = detected.ext;
+  return null;
+}
+
+/**
+ * Validates all uploaded files on req (`req.file` and `req.files`) using magic bytes.
  * Returns null if valid, or an error string.
  */
 function validateRequestImages(req) {
@@ -61,39 +68,26 @@ function validateRequestImages(req) {
   }
 
   for (const f of files) {
-    const detected = detectImageMagicTypeFromBytes(f.buffer);
-    if (!detected) {
-      return "Invalid image file content. Only JPEG, PNG, and WebP images are allowed.";
-    }
-    f.detectedMimeType = detected.mimeType;
-    f.detectedExt = detected.ext;
+    const err = validateUploadedFile(f);
+    if (err) return err;
   }
   return null;
 }
 
-function formatMulterError(err) {
-  if (!err) return "Upload failed";
-  if (err.code === "LIMIT_FILE_SIZE") {
-    return "Image is too large. Maximum allowed size is 5 MB.";
-  }
-  return err.message || "Invalid image upload";
-}
-
 /**
- * Wraps a single-file Multer memory middleware with size/MIME error handling and magic-byte validation.
+ * Middleware factory for single-field multipart image upload + magic-byte validation.
+ * Multipart parsing is handled by the Hono request adapter into `req.files` / `req.file`.
  */
-function handleSingleImageUpload(uploader, fieldName, handler) {
+function handleSingleImageUpload(_uploader, fieldName, handler) {
   return (req, res) => {
-    uploader.single(fieldName)(req, res, (err) => {
-      if (err) {
-        return res.status(400).json({ success: false, message: formatMulterError(err) });
-      }
-      const magicErr = validateRequestImages(req);
-      if (magicErr) {
-        return res.status(400).json({ success: false, message: magicErr });
-      }
-      return handler(req, res);
-    });
+    if (!req.file && req.files && !Array.isArray(req.files) && req.files[fieldName]?.[0]) {
+      req.file = req.files[fieldName][0];
+    }
+    const magicErr = validateRequestImages(req);
+    if (magicErr) {
+      return res.status(400).json({ success: false, message: magicErr });
+    }
+    return handler(req, res);
   };
 }
 
@@ -101,20 +95,10 @@ async function safeDeleteUploadIfUnreferenced(db, urlPath, r2Bucket) {
   return safeDeleteR2UploadIfUnreferenced(db, r2Bucket || getR2Bucket(), urlPath);
 }
 
-const memoryUploader = createMemoryUploader();
-const avatarUpload = memoryUploader;
-const dishUpload = memoryUploader;
-const restaurantUpload = memoryUploader;
-const registrationUpload = memoryUploader;
-
 module.exports = {
   MAX_IMAGE_SIZE_BYTES,
-  avatarUpload,
-  dishUpload,
-  restaurantUpload,
-  registrationUpload,
+  validateUploadedFile,
   validateRequestImages,
-  formatMulterError,
   handleSingleImageUpload,
   safeDeleteUploadIfUnreferenced,
 };

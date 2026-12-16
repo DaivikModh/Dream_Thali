@@ -1,4 +1,4 @@
-const http = require("http");
+const { createHonoApp } = require("../src/honoApp");
 const {
   MAX_IMAGE_SIZE_BYTES,
   setR2BucketOverride,
@@ -10,8 +10,8 @@ const {
   safeDeleteR2UploadIfUnreferenced,
 } = require("../services/r2StorageService");
 
-process.env.PORT = process.env.TEST_R2_PORT || "3497";
-require("../server");
+const app = createHonoApp();
+let currentMockR2 = null;
 
 let passed = 0;
 let failed = 0;
@@ -76,82 +76,49 @@ function makeWebpBuffer() {
   return Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "binary");
 }
 
-function multipartUpload(urlPath, fieldName, filename, fileBuffer, mimeType, token = null) {
-  return new Promise((resolve, reject) => {
-    const boundary = "----DreamThaliR2Test" + Math.random().toString(36).slice(2);
-    const crlf = "\r\n";
-    const header = Buffer.from(
-      `--${boundary}${crlf}` +
-        `Content-Disposition: form-data; name="${fieldName}"; filename="${filename}"${crlf}` +
-        `Content-Type: ${mimeType}${crlf}${crlf}`
-    );
-    const footer = Buffer.from(`${crlf}--${boundary}--${crlf}`);
-    const body = Buffer.concat([header, fileBuffer, footer]);
-
-    const headers = {
-      "Content-Type": `multipart/form-data; boundary=${boundary}`,
-      "Content-Length": body.length,
-    };
-    if (token) headers.Authorization = `Bearer ${token}`;
-
-    const req = http.request(
-      {
-        hostname: "localhost",
-        port: Number(process.env.PORT),
-        path: urlPath,
-        method: "POST",
-        headers,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          const buf = Buffer.concat(chunks);
-          let json = null;
-          try {
-            json = JSON.parse(buf.toString("utf8"));
-          } catch (_) {}
-          resolve({ status: res.statusCode, headers: res.headers, buffer: buf, json });
-        });
-      }
-    );
-    req.on("error", reject);
-    req.write(body);
-    req.end();
+async function multipartUpload(urlPath, fieldName, filename, fileBuffer, mimeType, token = null) {
+  const form = new FormData();
+  form.append(fieldName, new Blob([fileBuffer], { type: mimeType }), filename);
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const req = new Request(`http://localhost${urlPath}`, {
+    method: "POST",
+    headers,
+    body: form,
   });
+  const res = await app.fetch(req, { R2_BUCKET: currentMockR2, JWT_SECRET: "test-secret" }, { waitUntil() {} });
+  const buf = Buffer.from(await res.arrayBuffer());
+  let json = null;
+  try {
+    json = JSON.parse(buf.toString("utf8"));
+  } catch (_) {}
+  const outHeaders = {};
+  res.headers.forEach((v, k) => {
+    outHeaders[k.toLowerCase()] = v;
+  });
+  return { status: res.status, headers: outHeaders, buffer: buf, json };
 }
 
-function httpRequest(method, urlPath) {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: "localhost",
-        port: Number(process.env.PORT),
-        path: urlPath,
-        method,
-      },
-      (res) => {
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          const buf = Buffer.concat(chunks);
-          let json = null;
-          try {
-            json = JSON.parse(buf.toString("utf8"));
-          } catch (_) {}
-          resolve({ status: res.statusCode, headers: res.headers, buffer: buf, json });
-        });
-      }
-    );
-    req.on("error", reject);
-    req.end();
+async function httpRequest(method, urlPath) {
+  const req = new Request(`http://localhost${urlPath}`, { method });
+  const res = await app.fetch(req, { R2_BUCKET: currentMockR2, JWT_SECRET: "test-secret" }, { waitUntil() {} });
+  const buf = Buffer.from(await res.arrayBuffer());
+  let json = null;
+  try {
+    json = JSON.parse(buf.toString("utf8"));
+  } catch (_) {}
+  const outHeaders = {};
+  res.headers.forEach((v, k) => {
+    outHeaders[k.toLowerCase()] = v;
   });
+  return { status: res.status, headers: outHeaders, buffer: buf, json };
 }
 
 async function run() {
   console.log("\n=== Cloudflare R2 Storage Integration Tests ===\n");
 
   const mockR2 = createMockR2Bucket();
+  currentMockR2 = mockR2;
   setR2BucketOverride(mockR2);
 
   try {

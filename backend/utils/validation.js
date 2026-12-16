@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { getEnvVar } = require("./runtimeEnv");
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -17,11 +18,17 @@ function isValidEmail(email) {
  * Generates a cryptographically unpredictable 6-digit numeric OTP.
  */
 function generateSecureOtp() {
-  return String(crypto.randomInt(100000, 1000000));
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return String(100000 + (arr[0] % 900000));
 }
 
 function getOtpHmacSecret() {
-  return process.env.OTP_HMAC_SECRET || process.env.JWT_SECRET || "fallback_secret";
+  const secret = getEnvVar("OTP_HMAC_SECRET") || getEnvVar("JWT_SECRET");
+  if (!secret) {
+    throw new Error("OTP_HMAC_SECRET or JWT_SECRET must be configured");
+  }
+  return String(secret);
 }
 
 function hashOtp(otp) {
