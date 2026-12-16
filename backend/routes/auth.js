@@ -9,6 +9,7 @@ const {
   validateRequestImages,
   formatMulterError,
 } = require("../middlewares/upload");
+const { getR2Bucket, uploadImageToR2 } = require("../services/r2StorageService");
 
 // Simple in-memory IP rate limiter for public recovery endpoints
 const recoveryHits = new Map();
@@ -35,12 +36,23 @@ function recoveryRateLimit(maxHits = 15, windowMs = 15 * 60 * 1000) {
 // Unauthenticated pre-registration avatar upload (kept for backwards compatibility)
 router.post(
   "/avatar",
-  handleSingleImageUpload(avatarUpload, "avatar", (req, res) => {
+  handleSingleImageUpload(avatarUpload, "avatar", async (req, res) => {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "No avatar image provided" });
     }
-    const avatarUrl = `/uploads/avatars/${req.file.filename}`;
-    return res.status(201).json({ success: true, avatar_url: avatarUrl });
+    try {
+      const uploaded = await uploadImageToR2(getR2Bucket(req), req.file, {
+        folder: "avatars",
+        entityPrefix: "user",
+        entityId: "guest",
+      });
+      return res.status(201).json({ success: true, avatar_url: uploaded.url });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({
+        success: false,
+        message: err.message || "Error uploading avatar",
+      });
+    }
   })
 );
 

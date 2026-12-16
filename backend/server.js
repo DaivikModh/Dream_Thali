@@ -1,28 +1,48 @@
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
-const fs = require("fs");
+const { Readable } = require("stream");
 require("dotenv").config({ path: path.join(__dirname, ".env") });
+const { getR2Bucket, getImageFromR2 } = require("./services/r2StorageService");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-
-// Ensure uploads and release app folders exist
-const uploadsDir = path.join(__dirname, "uploads");
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
-const releaseAppDir = path.join(__dirname, "release app");
-if (!fs.existsSync(releaseAppDir)) {
-  fs.mkdirSync(releaseAppDir, { recursive: true });
-}
 
 // Middlewares
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use("/uploads", express.static(uploadsDir));
-app.use("/api/uploads", express.static(uploadsDir));
+
+// R2-backed image retrieval (replaces local express.static)
+async function handleUploadRetrieval(req, res) {
+  try {
+    const { folder, file } = req.params;
+    const r2Bucket = getR2Bucket(req);
+    const result = await getImageFromR2(r2Bucket, folder, file);
+    if (!result || !result.object || !result.object.body) {
+      return res.status(404).json({ success: false, message: "Image not found" });
+    }
+
+    res.setHeader("Content-Type", result.contentType);
+    res.setHeader("Cache-Control", result.cacheControl);
+    if (typeof result.object.size === "number") {
+      res.setHeader("Content-Length", result.object.size);
+    }
+
+    const body = result.object.body;
+    if (body instanceof Uint8Array || Buffer.isBuffer(body)) {
+      return res.status(200).send(Buffer.from(body));
+    }
+    const stream = typeof body.getReader === "function" ? Readable.fromWeb(body) : body;
+    return stream.pipe(res);
+  } catch (err) {
+    console.error("Image retrieval error:", err.message);
+    return res.status(500).json({ success: false, message: "Error retrieving image" });
+  }
+}
+
+app.get("/uploads/:folder/:file", handleUploadRetrieval);
+app.get("/api/uploads/:folder/:file", handleUploadRetrieval);
 
 // Route handlers
 const authRoutes = require("./routes/auth");

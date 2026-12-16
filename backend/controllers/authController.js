@@ -3,7 +3,8 @@ const jwt = require("jsonwebtoken");
 const db = require("../config/db");
 const NotificationService = require("../services/notificationService");
 const MailService = require("../services/mailService");
-const { safeUnlinkDiskPath, safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
 const {
   normalizeEmail,
   isValidEmail,
@@ -23,16 +24,6 @@ const GENERIC_RECOVERY_MESSAGE =
 const generateToken = (userId, role, tokenVersion = 0) => {
   return jwt.sign({ userId, role, tokenVersion }, JWT_SECRET, { expiresIn: "30d" });
 };
-
-function cleanupRequestFiles(req) {
-  if (req.file) safeUnlinkDiskPath(req.file.path);
-  if (req.files) {
-    const list = Array.isArray(req.files) ? req.files : Object.values(req.files).flat();
-    for (const f of list) {
-      safeUnlinkDiskPath(f.path);
-    }
-  }
-}
 
 const AuthController = {
   // Register Customer
@@ -172,21 +163,12 @@ const AuthController = {
     const uploadedAvatarFile = req.files?.avatar?.[0];
     const uploadedRestaurantPhotoFile = req.files?.restaurant_photo?.[0];
 
-    const resolvedAvatarUrl = uploadedAvatarFile
-      ? `/uploads/avatars/${uploadedAvatarFile.filename}`
-      : avatar_url
-      ? avatar_url.trim()
-      : null;
-
-    const resolvedRestaurantPhotoUrl = uploadedRestaurantPhotoFile
-      ? `/uploads/restaurants/${uploadedRestaurantPhotoFile.filename}`
-      : photo_url
-      ? photo_url.trim()
-      : null;
+    let resolvedAvatarUrl = avatar_url ? avatar_url.trim() : null;
+    let resolvedRestaurantPhotoUrl = photo_url ? photo_url.trim() : null;
+    const uploadedR2Urls = [];
 
     try {
       if (!name || !phone || !email || !password || !restaurant_name || !restaurant_phone) {
-        cleanupRequestFiles(req);
         return res.status(400).json({
           success: false,
           message: "Owner name, phone, email, password, restaurant name, and restaurant contact phone are required",
@@ -195,7 +177,6 @@ const AuthController = {
 
       const normalizedEmail = normalizeEmail(email);
       if (!isValidEmail(normalizedEmail)) {
-        cleanupRequestFiles(req);
         return res.status(400).json({
           success: false,
           message: "Please enter a valid email address",
@@ -204,7 +185,6 @@ const AuthController = {
 
       const existing = await client.query("SELECT id FROM users WHERE phone = $1", [phone.trim()]);
       if (existing.rowCount > 0) {
-        cleanupRequestFiles(req);
         return res.status(409).json({
           success: false,
           message: "An account with this phone number already exists",
@@ -216,7 +196,6 @@ const AuthController = {
         [normalizedEmail]
       );
       if (existingEmail.rowCount > 0) {
-        cleanupRequestFiles(req);
         return res.status(409).json({
           success: false,
           message: "An account with this email address already exists",
@@ -227,14 +206,12 @@ const AuthController = {
       if (trimmedUpi) {
         const vpaRegex = /^[\w.\-]+@[\w.\-]+$/;
         if (!vpaRegex.test(trimmedUpi)) {
-          cleanupRequestFiles(req);
           return res.status(400).json({
             success: false,
             message: "Invalid UPI ID format (e.g., username@bank)",
           });
         }
         if (!["personal", "merchant"].includes(upi_account_type)) {
-          cleanupRequestFiles(req);
           return res.status(400).json({
             success: false,
             message: "UPI account type must be either 'personal' or 'merchant'",
@@ -256,7 +233,7 @@ const AuthController = {
          RETURNING id, name, phone, email, email_verified_at, role, preferred_language, avatar_url, token_version`,
         [name.trim(), phone.trim(), normalizedEmail, passwordHash, lang, resolvedAvatarUrl]
       );
-      const user = userRes.rows[0];
+      let user = userRes.rows[0];
 
       const restRes = await client.query(
         `INSERT INTO restaurants 
@@ -274,7 +251,39 @@ const AuthController = {
           autoUpiEnabled,
         ]
       );
-      const restaurant = restRes.rows[0];
+      let restaurant = restRes.rows[0];
+
+      const r2Bucket = getR2Bucket(req);
+      if (uploadedAvatarFile) {
+        const uploadedAvatar = await uploadImageToR2(r2Bucket, uploadedAvatarFile, {
+          folder: "avatars",
+          entityPrefix: "user",
+          entityId: user.id,
+        });
+        resolvedAvatarUrl = uploadedAvatar.url;
+        uploadedR2Urls.push(resolvedAvatarUrl);
+        const updUser = await client.query(
+          `UPDATE users SET avatar_url = $1 WHERE id = $2
+           RETURNING id, name, phone, email, email_verified_at, role, preferred_language, avatar_url, token_version`,
+          [resolvedAvatarUrl, user.id]
+        );
+        user = updUser.rows[0];
+      }
+
+      if (uploadedRestaurantPhotoFile) {
+        const uploadedRestPhoto = await uploadImageToR2(r2Bucket, uploadedRestaurantPhotoFile, {
+          folder: "restaurants",
+          entityPrefix: "restaurant",
+          entityId: restaurant.id,
+        });
+        resolvedRestaurantPhotoUrl = uploadedRestPhoto.url;
+        uploadedR2Urls.push(resolvedRestaurantPhotoUrl);
+        const updRest = await client.query(
+          `UPDATE restaurants SET photo_url = $1 WHERE id = $2 RETURNING *`,
+          [resolvedRestaurantPhotoUrl, restaurant.id]
+        );
+        restaurant = updRest.rows[0];
+      }
 
       // Notify platform administrator(s) of new restaurant approval request
       try {
@@ -300,7 +309,10 @@ const AuthController = {
       });
     } catch (error) {
       await client.query("ROLLBACK");
-      cleanupRequestFiles(req);
+      const r2Bucket = getR2Bucket(req);
+      for (const u of uploadedR2Urls) {
+        await deleteR2ObjectByUrl(r2Bucket, u);
+      }
       if (error.code === "23505") {
         return res.status(409).json({
           success: false,
@@ -446,9 +458,16 @@ const AuthController = {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "No avatar image provided" });
     }
-    const newAvatarUrl = `/uploads/avatars/${req.file.filename}`;
+    const r2Bucket = getR2Bucket(req);
+    let uploadedAvatar = null;
     try {
       const oldAvatarUrl = req.user.avatar_url;
+      uploadedAvatar = await uploadImageToR2(r2Bucket, req.file, {
+        folder: "avatars",
+        entityPrefix: "user",
+        entityId: req.user.id,
+      });
+      const newAvatarUrl = uploadedAvatar.url;
 
       const result = await db.query(
         `UPDATE users SET avatar_url = $1, updated_at = NOW()
@@ -458,7 +477,7 @@ const AuthController = {
       );
 
       if (oldAvatarUrl && oldAvatarUrl !== newAvatarUrl) {
-        await safeDeleteUploadIfUnreferenced(db, oldAvatarUrl);
+        await safeDeleteUploadIfUnreferenced(db, oldAvatarUrl, r2Bucket);
       }
 
       return res.json({
@@ -468,9 +487,14 @@ const AuthController = {
         user: result.rows[0],
       });
     } catch (error) {
-      safeUnlinkDiskPath(req.file.path);
+      if (uploadedAvatar) {
+        await deleteR2ObjectByUrl(r2Bucket, uploadedAvatar.url);
+      }
       console.error("uploadProfileAvatar error:", error);
-      return res.status(500).json({ success: false, message: "Error uploading profile photo" });
+      return res.status(error.statusCode || 500).json({
+        success: false,
+        message: error.statusCode ? error.message : "Error uploading profile photo",
+      });
     }
   },
 

@@ -1,7 +1,8 @@
 const bcrypt = require("bcrypt");
 const db = require("../config/db");
 const NotificationService = require("../services/notificationService");
-const { safeUnlinkDiskPath, safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
 const { normalizeEmail, isValidEmail } = require("../utils/validation");
 
 const AdminController = {
@@ -484,20 +485,27 @@ const AdminController = {
     if (!req.file) {
       return res.status(400).json({ success: false, message: "No photo provided" });
     }
-    const newPhotoUrl = `/uploads/restaurants/${req.file.filename}`;
+    const r2Bucket = getR2Bucket(req);
+    let uploadedPhoto = null;
     try {
       const restRes = await db.query("SELECT id, owner_id, photo_url FROM restaurants WHERE id = $1", [restaurantId]);
       if (restRes.rowCount === 0) {
-        safeUnlinkDiskPath(req.file.path);
         return res.status(404).json({ success: false, message: "Restaurant not found" });
       }
       const oldPhoto = restRes.rows[0].photo_url;
+      uploadedPhoto = await uploadImageToR2(r2Bucket, req.file, {
+        folder: "restaurants",
+        entityPrefix: "restaurant",
+        entityId: restaurantId,
+      });
+      const newPhotoUrl = uploadedPhoto.url;
+
       await db.query("UPDATE restaurants SET photo_url = $1, updated_at = NOW() WHERE id = $2", [
         newPhotoUrl,
         restaurantId,
       ]);
       if (oldPhoto && oldPhoto !== newPhotoUrl) {
-        await safeDeleteUploadIfUnreferenced(db, oldPhoto);
+        await safeDeleteUploadIfUnreferenced(db, oldPhoto, r2Bucket);
       }
       await db.query(
         `INSERT INTO audit_events (actor_user_id, restaurant_id, event_type, entity_type, entity_id, details)
@@ -506,9 +514,14 @@ const AdminController = {
       );
       return res.json({ success: true, photo_url: newPhotoUrl });
     } catch (error) {
-      safeUnlinkDiskPath(req.file.path);
+      if (uploadedPhoto) {
+        await deleteR2ObjectByUrl(r2Bucket, uploadedPhoto.url);
+      }
       console.error("Admin uploadRestaurantPhoto error:", error);
-      return res.status(500).json({ success: false, message: "Error uploading restaurant photo" });
+      return res.status(error.statusCode || 500).json({
+        success: false,
+        message: error.statusCode ? error.message : "Error uploading restaurant photo",
+      });
     }
   },
 

@@ -1,9 +1,8 @@
-const fs = require("fs");
-const path = require("path");
 const db = require("../config/db");
 const translationService = require("../services/translationService");
 const NotificationService = require("../services/notificationService");
-const { safeUnlinkDiskPath, safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { safeDeleteUploadIfUnreferenced } = require("../middlewares/upload");
+const { getR2Bucket, uploadImageToR2, deleteR2ObjectByUrl } = require("../services/r2StorageService");
 const { normalizeEmail, isValidEmail } = require("../utils/validation");
 
 const getTodayDateString = (tz = "Asia/Kolkata") => {
@@ -388,6 +387,8 @@ const OwnerController = {
 
   // Dish Photo Support (Backend Only)
   uploadDishPhoto: async (req, res) => {
+    const r2Bucket = getR2Bucket(req);
+    let uploadedDish = null;
     try {
       const { id } = req.params;
       if (!req.file) {
@@ -400,36 +401,37 @@ const OwnerController = {
         [id, req.restaurant.id]
       );
       if (itemRes.rowCount === 0) {
-        if (req.file.path && fs.existsSync(req.file.path)) {
-          try {
-            fs.unlinkSync(req.file.path);
-          } catch (_) {}
-        }
         return res.status(404).json({ success: false, message: "Food item not found or unauthorized" });
       }
 
       const oldPhotoUrl = itemRes.rows[0].photo_url;
-      const newPhotoUrl = `/uploads/dishes/${req.file.filename}`;
+      uploadedDish = await uploadImageToR2(r2Bucket, req.file, {
+        folder: "dishes",
+        entityPrefix: "dish",
+        entityId: id,
+      });
+      const newPhotoUrl = uploadedDish.url;
 
       await db.query(
         "UPDATE food_items SET photo_url = $1, updated_at = NOW() WHERE id = $2 AND restaurant_id = $3",
         [newPhotoUrl, id, req.restaurant.id]
       );
 
-      // Clean up old file if exists
-      if (oldPhotoUrl && oldPhotoUrl.startsWith("/uploads/dishes/")) {
-        const oldPath = path.join(__dirname, "..", oldPhotoUrl);
-        if (fs.existsSync(oldPath)) {
-          try {
-            fs.unlinkSync(oldPath);
-          } catch (_) {}
-        }
+      // Clean up old R2 object only if no other record references it
+      if (oldPhotoUrl && oldPhotoUrl !== newPhotoUrl) {
+        await safeDeleteUploadIfUnreferenced(db, oldPhotoUrl, r2Bucket);
       }
 
       return res.json({ success: true, photo_url: newPhotoUrl });
     } catch (error) {
+      if (uploadedDish) {
+        await deleteR2ObjectByUrl(r2Bucket, uploadedDish.url);
+      }
       console.error("Owner uploadDishPhoto error:", error);
-      return res.status(500).json({ success: false, message: "Error uploading dish photo" });
+      return res.status(error.statusCode || 500).json({
+        success: false,
+        message: error.statusCode ? error.message : "Error uploading dish photo",
+      });
     }
   },
 
@@ -450,13 +452,8 @@ const OwnerController = {
         [id, req.restaurant.id]
       );
 
-      if (oldPhotoUrl && oldPhotoUrl.startsWith("/uploads/dishes/")) {
-        const oldPath = path.join(__dirname, "..", oldPhotoUrl);
-        if (fs.existsSync(oldPath)) {
-          try {
-            fs.unlinkSync(oldPath);
-          } catch (_) {}
-        }
+      if (oldPhotoUrl) {
+        await safeDeleteUploadIfUnreferenced(db, oldPhotoUrl, getR2Bucket(req));
       }
 
       return res.json({ success: true, message: "Dish photo removed" });
@@ -2424,10 +2421,18 @@ OwnerController.uploadRestaurantPhoto = async (req, res) => {
   if (!req.file) {
     return res.status(400).json({ success: false, message: "No photo provided" });
   }
-  const newPhotoUrl = `/uploads/restaurants/${req.file.filename}`;
+  const r2Bucket = getR2Bucket(req);
+  let uploadedPhoto = null;
   try {
     const restRes = await db.query("SELECT photo_url FROM restaurants WHERE id = $1", [req.restaurant.id]);
     const oldPhoto = restRes.rows[0]?.photo_url;
+
+    uploadedPhoto = await uploadImageToR2(r2Bucket, req.file, {
+      folder: "restaurants",
+      entityPrefix: "restaurant",
+      entityId: req.restaurant.id,
+    });
+    const newPhotoUrl = uploadedPhoto.url;
 
     const updated = await db.query(
       "UPDATE restaurants SET photo_url = $1, updated_at = NOW() WHERE id = $2 RETURNING *",
@@ -2435,7 +2440,7 @@ OwnerController.uploadRestaurantPhoto = async (req, res) => {
     );
 
     if (oldPhoto && oldPhoto !== newPhotoUrl) {
-      await safeDeleteUploadIfUnreferenced(db, oldPhoto);
+      await safeDeleteUploadIfUnreferenced(db, oldPhoto, r2Bucket);
     }
 
     return res.json({
@@ -2445,9 +2450,14 @@ OwnerController.uploadRestaurantPhoto = async (req, res) => {
       restaurant: updated.rows[0],
     });
   } catch (error) {
-    safeUnlinkDiskPath(req.file.path);
+    if (uploadedPhoto) {
+      await deleteR2ObjectByUrl(r2Bucket, uploadedPhoto.url);
+    }
     console.error("uploadRestaurantPhoto error:", error);
-    return res.status(500).json({ success: false, message: "Error uploading restaurant photo" });
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.statusCode ? error.message : "Error uploading restaurant photo",
+    });
   }
 };
 

@@ -1,36 +1,14 @@
-const path = require("path");
-const fs = require("fs");
+const { Readable } = require("stream");
+const { getR2Bucket, headApkFromR2, getApkFromR2 } = require("../services/r2StorageService");
 
-const RELEASE_DIR = path.resolve(__dirname, "..", "release app");
 const APK_FILENAME = "app-release.apk";
-const APK_PATH = path.join(RELEASE_DIR, APK_FILENAME);
-
-/**
- * Inspects the fixed release APK file without exposing filesystem paths.
- * Returns fs.Stats if the file exists and is a regular file, or null if absent.
- */
-async function getApkStats() {
-  try {
-    const stats = await fs.promises.stat(APK_PATH);
-    if (!stats.isFile()) {
-      return null;
-    }
-    await fs.promises.access(APK_PATH, fs.constants.R_OK);
-    return stats;
-  } catch (err) {
-    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
-      return null;
-    }
-    throw err;
-  }
-}
 
 /**
  * Reads and validates an optional external APK release URL (e.g. GitHub Release asset).
  * Returns a normalized http/https URL string, or null if unset/invalid.
  */
-function getConfiguredReleaseUrl() {
-  const raw = String(process.env.APP_RELEASE_URL || "").trim();
+function getConfiguredReleaseUrl(env = process.env) {
+  const raw = String((env && env.APP_RELEASE_URL) || "").trim();
   if (!raw) {
     return null;
   }
@@ -46,55 +24,14 @@ function getConfiguredReleaseUrl() {
 }
 
 /**
- * GET /api/app/version
- * Public endpoint returning availability and metadata for the latest APK release.
- */
-exports.getAppVersion = async (req, res) => {
-  try {
-    const stats = await getApkStats();
-    if (stats) {
-      return res.status(200).json({
-        success: true,
-        available: true,
-        fileName: APK_FILENAME,
-        fileSize: stats.size,
-        downloadUrl: "/api/app/download",
-      });
-    }
-
-    const releaseUrl = getConfiguredReleaseUrl();
-    if (releaseUrl) {
-      return res.status(200).json({
-        success: true,
-        available: true,
-        fileName: APK_FILENAME,
-        downloadUrl: "/api/app/download",
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      available: false,
-      message: "No app release is currently available.",
-    });
-  } catch (err) {
-    console.error("Failed to check app release status:", err.code || err.message);
-    return res.status(500).json({
-      success: false,
-      message: "Unable to check app release status.",
-    });
-  }
-};
-
-/**
  * Returns true when the request is a browser page navigation (prefers text/html)
  * rather than a direct/programmatic download request (?direct=1 or non-HTML client).
  */
 function isBrowserPageRequest(req) {
-  if (req.query.direct === "1" || req.query.raw === "1") {
+  if (req.query?.direct === "1" || req.query?.raw === "1") {
     return false;
   }
-  const accept = String(req.headers.accept || "");
+  const accept = String(req.headers?.accept || "");
   return accept.includes("text/html");
 }
 
@@ -162,17 +99,60 @@ function renderOneShotDownloadPage() {
 }
 
 /**
+ * GET /api/app/version
+ * Public endpoint returning availability and metadata for the latest APK release.
+ */
+exports.getAppVersion = async (req, res) => {
+  try {
+    const r2Bucket = getR2Bucket(req);
+    const r2Head = await headApkFromR2(r2Bucket);
+    if (r2Head) {
+      return res.status(200).json({
+        success: true,
+        available: true,
+        fileName: APK_FILENAME,
+        fileSize: r2Head.size,
+        downloadUrl: "/api/app/download",
+      });
+    }
+
+    const releaseUrl = getConfiguredReleaseUrl();
+    if (releaseUrl) {
+      return res.status(200).json({
+        success: true,
+        available: true,
+        fileName: APK_FILENAME,
+        downloadUrl: "/api/app/download",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      available: false,
+      message: "No app release is currently available.",
+    });
+  } catch (err) {
+    console.error("Failed to check app release status:", err.code || err.message);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to check app release status.",
+    });
+  }
+};
+
+/**
  * GET /api/app/download
- * Public endpoint that streams the latest release APK directly to the client,
- * or redirects to APP_RELEASE_URL (e.g. a GitHub Release asset) when no local APK is present.
+ * Public endpoint that streams the latest release APK from R2,
+ * or redirects to APP_RELEASE_URL (e.g. a GitHub Release asset) when R2 does not contain the APK.
  * For browser navigations, serves a one-shot page that starts the download once and closes the tab.
  */
 exports.downloadApp = async (req, res) => {
   try {
-    const stats = await getApkStats();
-    const releaseUrl = !stats ? getConfiguredReleaseUrl() : null;
+    const r2Bucket = getR2Bucket(req);
+    const r2Head = await headApkFromR2(r2Bucket);
+    const releaseUrl = !r2Head ? getConfiguredReleaseUrl() : null;
 
-    if (!stats && !releaseUrl) {
+    if (!r2Head && !releaseUrl) {
       return res.status(404).json({
         success: false,
         message: "The latest app release is currently unavailable.",
@@ -185,19 +165,34 @@ exports.downloadApp = async (req, res) => {
       return res.status(200).send(renderOneShotDownloadPage());
     }
 
-    if (!stats && releaseUrl) {
+    if (!r2Head && releaseUrl) {
       return res.redirect(302, releaseUrl);
+    }
+
+    const r2Obj = await getApkFromR2(r2Bucket);
+    if (!r2Obj || !r2Obj.body) {
+      return res.status(404).json({
+        success: false,
+        message: "The latest app release is currently unavailable.",
+      });
     }
 
     res.setHeader("Content-Type", "application/vnd.android.package-archive");
     res.setHeader("Content-Disposition", `attachment; filename="${APK_FILENAME}"`);
-    res.setHeader("Content-Length", stats.size);
+    if (typeof r2Obj.size === "number") {
+      res.setHeader("Content-Length", r2Obj.size);
+    }
 
-    const stream = fs.createReadStream(APK_PATH);
+    if (r2Obj.body instanceof Uint8Array || Buffer.isBuffer(r2Obj.body)) {
+      return res.status(200).send(Buffer.from(r2Obj.body));
+    }
+
+    const nodeStream =
+      typeof r2Obj.body.getReader === "function" ? Readable.fromWeb(r2Obj.body) : r2Obj.body;
 
     const cleanup = () => {
-      if (!stream.destroyed) {
-        stream.destroy();
+      if (typeof nodeStream.destroy === "function" && !nodeStream.destroyed) {
+        nodeStream.destroy();
       }
     };
 
@@ -208,8 +203,8 @@ exports.downloadApp = async (req, res) => {
       }
     });
 
-    stream.on("error", (err) => {
-      console.error("Error streaming app release:", err.code || err.message);
+    nodeStream.on("error", (err) => {
+      console.error("Error streaming app release from R2:", err.code || err.message);
       cleanup();
       if (!res.headersSent) {
         return res.status(500).json({
@@ -222,7 +217,7 @@ exports.downloadApp = async (req, res) => {
       }
     });
 
-    stream.pipe(res);
+    nodeStream.pipe(res);
   } catch (err) {
     console.error("Failed to initiate app download:", err.code || err.message);
     if (!res.headersSent) {
@@ -233,3 +228,8 @@ exports.downloadApp = async (req, res) => {
     }
   }
 };
+
+exports.APK_FILENAME = APK_FILENAME;
+exports.getConfiguredReleaseUrl = getConfiguredReleaseUrl;
+exports.isBrowserPageRequest = isBrowserPageRequest;
+exports.renderOneShotDownloadPage = renderOneShotDownloadPage;
