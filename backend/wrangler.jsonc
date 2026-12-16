@@ -16,6 +16,12 @@
       "id": "6028cc63d582409b8001549f2d5604da"
     }
   ],
+  "kv_namespaces": [
+    {
+      "binding": "RATE_LIMIT_KV",
+      "id": "ccdc00f96bf547a6b30b29ad4f977898"
+    }
+  ],
   "vars": {
     "GMAIL_USER": "dreamthali.info@gmail.com",
     "GOOGLE_REDIRECT_URI": "https://developers.google.com/oauthplayground",

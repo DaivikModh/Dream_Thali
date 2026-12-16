@@ -8,8 +8,8 @@
 
 While Google Play Store approval is in progress, you can download the latest Android APK directly:
 
-- **Direct APK Download:** [`https://api-snaporder.onrender.com/api/app/download`](https://api-snaporder.onrender.com/api/app/download)
-- **Release Status / Metadata:** [`https://api-snaporder.onrender.com/api/app/version`](https://api-snaporder.onrender.com/api/app/version)
+- **Direct APK Download:** [`https://dream-thali-api.daivikmodh9.workers.dev/api/app/download`](https://dream-thali-api.daivikmodh9.workers.dev/api/app/download)
+- **Release Status / Metadata:** [`https://dream-thali-api.daivikmodh9.workers.dev/api/app/version`](https://dream-thali-api.daivikmodh9.workers.dev/api/app/version)
 
 > On Android, tap the download link, allow installation from your browser if prompted, and install `app-release.apk`.
 
@@ -22,7 +22,7 @@ While Google Play Store approval is in progress, you can download the latest And
 | **Mobile App** | Flutter, Dart, Provider, `http`, `shared_preferences`, `flutter_local_notifications`, `geolocator`, `image_picker`, `flutter_localizations` (`intl`) |
 | **Backend API** | Node.js, Express 5, PostgreSQL (`pg`), JWT (`jsonwebtoken`), `bcrypt`, `multer`, `cors`, `dotenv` |
 | **Email Delivery** | Google Gmail API (`googleapis` OAuth 2.0 over HTTPS) |
-| **Deployment** | Render (Backend API) + GitHub Releases (APK hosting via `APP_RELEASE_URL`) |
+| **Deployment** | Cloudflare Workers (`dream-thali-api`) + Hyperdrive (Supabase) + Cloudflare R2 (`dream-thali-bucket`) |
 
 ---
 
